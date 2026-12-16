@@ -133,6 +133,8 @@ def extract_jobstreet_jobs(
 
         salary_label = str(job.get("salaryLabel") or "").replace("\xa0", " ").strip()
         sal_min, sal_max, sal_cur, sal_period = _parse_salary_label(salary_label)
+        has_numeric_salary = sal_min is not None or sal_max is not None or any(ch.isdigit() for ch in salary_label)
+        clean_salary = salary_label if has_numeric_salary else ""
 
         teaser = str(job.get("teaser") or "").strip()
         bullets = job.get("bulletPoints")
@@ -150,7 +152,7 @@ def extract_jobstreet_jobs(
                 location=location,
                 workplace_type=workplace,
                 employment_type=employment,
-                salary=salary_label,
+                salary=clean_salary,
                 tags=tags,
                 description=description,
                 requirements=reqs[:8],

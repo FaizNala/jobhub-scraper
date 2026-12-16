@@ -447,6 +447,14 @@ def test_extract_jobstreet_jobs_parses_redux_idr_salary_and_teaser() -> None:
                         ],
                     },
                     {
+                        "id": "96497538",
+                        "title": "Project Lead (Data Centre)",
+                        "companyName": "Cushman & Wakefield",
+                        "listingDate": "2026-12-15T04:00:00.000Z",
+                        "salaryLabel": "Corporate perks, wellness & growth opportunities.",
+                        "locations": [{"label": "Batam"}],
+                    },
+                    {
                         "id": "96000001",
                         "title": "Old Archive",
                         "companyName": "OldCo",
@@ -463,7 +471,7 @@ def test_extract_jobstreet_jobs_parses_redux_idr_salary_and_teaser() -> None:
     )
 
     jobs = extract_jobstreet_jobs(html, max_age_days=30, now=ref_now)
-    assert len(jobs) == 1
+    assert len(jobs) == 2
     job = jobs[0]
     assert job.source_provider == "jobstreet"
     assert job.external_id == "96477514"
@@ -476,6 +484,8 @@ def test_extract_jobstreet_jobs_parses_redux_idr_salary_and_teaser() -> None:
     assert "Melayani pelanggan" in (job.description or "")
     assert job.requirements == ["Minimal pengalaman CS 1 tahun"]
     assert job.raw_url == "https://id.jobstreet.com/id/job/96477514"
+    assert jobs[1].salary == ""
+    assert jobs[1].salary_min is None
 
 
 def test_extract_karirhub_jobs_parses_rsc_payload_and_expiry() -> None:
