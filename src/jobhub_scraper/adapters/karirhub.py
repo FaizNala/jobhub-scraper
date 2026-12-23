@@ -12,7 +12,7 @@ from ..models import NormalizedVacancy, ScrapeTarget
 logger = logging.getLogger("jobhub_scraper")
 
 _KARIRHUB_LIST_URL = "https://karirhub.kemnaker.go.id/lowongan-dalam-negeri/lowongan"
-_KARIRHUB_MAX_PAGES = 25
+_KARIRHUB_MAX_PAGES = 10
 _RSC_PUSH_RE = re.compile(r'self\.__next_f\.push\(\[1,"((?:\\.|[^"\\])*)"\]\)')
 _WIB_TZ = timezone(timedelta(hours=7))
 
@@ -31,8 +31,10 @@ class KarirhubAdapter:
     async def fetch(self, target: ScrapeTarget | None = None) -> list[NormalizedVacancy]:
         collected: list[NormalizedVacancy] = []
         seen_ids: set[str] = set()
+        query = target.query.strip() if target else ""
+        max_pages = _KARIRHUB_MAX_PAGES
 
-        for page in range(1, _KARIRHUB_MAX_PAGES + 1):
+        for page in range(1, max_pages + 1):
             res = await self._fetcher.get(_KARIRHUB_LIST_URL, params={"page": str(page)})
             if res.status_code >= 400:
                 if page == 1:
@@ -43,13 +45,13 @@ class KarirhubAdapter:
             if not raw_jobs:
                 break
 
-            batch = extract_karirhub_jobs(res.text, max_age_days=30)
+            batch = extract_karirhub_jobs(res.text, max_age_days=30, query=query)
             for item in batch:
                 if item.external_id not in seen_ids:
                     seen_ids.add(item.external_id)
                     collected.append(item)
 
-            if len(batch) == 0:
+            if len(raw_jobs) == 0:
                 break
 
         return collected
@@ -89,12 +91,14 @@ def extract_karirhub_jobs(
     html: str,
     max_age_days: int | None = 30,
     now: datetime | None = None,
+    query: str = "",
 ) -> list[NormalizedVacancy]:
     """Extract fresh active Indonesian vacancies from Karirhub Kemnaker RSC HTML."""
     raw_jobs = _find_rsc_jobs(html)
     if not raw_jobs:
         return []
 
+    query_tokens = [tok for tok in re.split(r"[^a-z0-9]+", query.lower()) if len(tok) >= 2]
     ref_now = now or datetime.now(timezone.utc)
     cutoff = ref_now - timedelta(days=max_age_days) if max_age_days is not None else None
     out: list[NormalizedVacancy] = []
@@ -117,16 +121,29 @@ def extract_karirhub_jobs(
         if not ext_id or not title or not company:
             continue
 
+        if query_tokens:
+            haystack = " ".join(
+                (
+                    title.lower(),
+                    str(job.get("jobFunctionName") or "").lower(),
+                    " ".join(
+                        str(s.get("name") if isinstance(s, dict) else s).lower()
+                        for s in (job.get("skills") or [])
+                    ),
+                )
+            )
+            if not any(tok in haystack for tok in query_tokens):
+                continue
+
         location = _parse_location(job)
+        workplace = _map_workplace(job)
         employment = _map_employment(job.get("jobTypeName"))
         sal_min, sal_max, sal_cur, sal_period = _parse_salary(job)
         tags = _collect_tags(job)
+        raw_desc = str(job.get("description") or job.get("jobDescription") or "").strip() or None
 
-        platform_link = str(job.get("platformLink") or "").strip()
-        if platform_link.lower().startswith(("https://", "http://")):
-            raw_url = platform_link
-        else:
-            raw_url = f"https://karirhub.kemnaker.go.id/lowongan-dalam-negeri/lowongan/{ext_id}"
+        # Always keep Karirhub's own detail URL so hydration can parse RSC reliably instead of chasing external redirects.
+        raw_url = f"https://karirhub.kemnaker.go.id/lowongan-dalam-negeri/lowongan/{ext_id}"
 
         posted_at = created_raw[:10] if len(created_raw) >= 10 else None
         out.append(
@@ -134,9 +151,10 @@ def extract_karirhub_jobs(
                 title=title,
                 company=company,
                 location=location,
-                workplace_type="On-Site",
+                workplace_type=workplace,
                 employment_type=employment,
                 tags=tags,
+                description=raw_desc,
                 posted_at=posted_at,
                 source_provider="karirhub",
                 external_id=ext_id,
@@ -188,11 +206,22 @@ def _parse_salary(job: dict[str, Any]) -> tuple[int | None, int | None, str | No
     return sal_min, sal_max, currency, "monthly"
 
 
+def _map_workplace(job: dict[str, Any]) -> str:
+    if job.get("isRemote") is True or job.get("remote") is True:
+        return "Remote"
+    combined = " ".join(
+        str(job.get(k) or "") for k in ("workplaceType", "workArrangement", "workMode", "title")
+    ).lower()
+    if "remote" in combined or "wfh" in combined or "work from home" in combined:
+        return "Remote"
+    if "hybrid" in combined or "hibrid" in combined:
+        return "Hybrid"
+    return "On-Site"
+
+
 def _collect_tags(job: dict[str, Any]) -> list[str]:
-    candidates: list[str] = [
-        str(job.get("industryName") or ""),
-        str(job.get("jobFunctionName") or ""),
-    ]
+    # Only keep explicit candidate skills so industry names do not pollute category/ATS scoring.
+    candidates: list[str] = []
     skills = job.get("skills")
     if isinstance(skills, list):
         for s in skills:

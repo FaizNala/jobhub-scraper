@@ -101,8 +101,10 @@ async def run_once(
         for adapter in adapters:
             if not adapter.supports(target):
                 continue
-            if adapter.name in ("techinasia", "karirhub", "wwr", "career_jsonld") and adapter.name in ran_adapters:
-                continue
+            if adapter.name in ("techinasia", "karirhub", "wwr", "career_jsonld"):
+                # Broad feed sweeps fetch these unfiltered once; outside feed mode only run once per cycle.
+                if include_feeds or adapter.name in ran_adapters:
+                    continue
             try:
                 items = await adapter.fetch(target)
                 collected.extend(items)
@@ -135,7 +137,7 @@ async def run_once(
             for adapter in adapters
             if adapter.name in _BROAD_FEED_ADAPTERS
             and (
-                adapter.name in ("kalibrr", "dealls", "glints", "jobstreet")
+                adapter.name in ("kalibrr", "dealls", "glints", "jobstreet", "karirhub", "wwr", "career_jsonld", "techinasia")
                 or adapter.name not in ran_adapters
             )
         ]
@@ -258,19 +260,30 @@ async def _run_cli_async(args: argparse.Namespace) -> int:
                         if run_feeds:
                             last_feed_run = time.monotonic()
                         hydrated = 0
-                        if args.hydrate_limit > 0:
-                            _, hydrated, _ = await hydrate_batch(
-                                fetcher,
-                                client,
-                                limit=int(args.hydrate_limit),
-                                concurrency=int(args.concurrency),
-                            )
+                        checked_total = 0
+                        hydrate_errors_total = 0
+                        hydrate_limit = int(args.hydrate_limit)
+                        if hydrate_limit > 0:
+                            for _ in range(5):
+                                checked, batch_hydrated, batch_errors = await hydrate_batch(
+                                    fetcher,
+                                    client,
+                                    limit=hydrate_limit,
+                                    concurrency=int(args.concurrency),
+                                )
+                                checked_total += checked
+                                hydrated += batch_hydrated
+                                hydrate_errors_total += batch_errors
+                                if checked < hydrate_limit:
+                                    break
                         logger.info(
-                            "Cycle done: targets=%d feeds=%s upserted=%d hydrated=%d errors=%d",
+                            "Cycle done: targets=%d feeds=%s upserted=%d hydrate_checked=%d hydrated=%d hydrate_errors=%d errors=%d",
                             report.targets_processed,
                             run_feeds,
                             report.vacancies_upserted,
+                            checked_total,
                             hydrated,
+                            hydrate_errors_total,
                             len(report.adapter_errors),
                         )
                     except Exception:
