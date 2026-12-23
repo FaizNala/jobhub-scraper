@@ -17,31 +17,26 @@ _GLINTS_HREF_RE = re.compile(r'href="(/id/opportunities/jobs/[^"?]+/([0-9a-f-]{3
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 _GLINTS_BROAD_KEYWORDS: tuple[str, ...] = (
-    "",
-    "admin",
-    "sales",
+    "software engineer",
+    "developer",
+    "backend",
+    "frontend",
+    "fullstack",
+    "data analyst",
+    "product manager",
+    "project manager",
+    "ui/ux",
+    "desain",
     "marketing",
+    "sales",
     "finance",
     "accounting",
-    "customer service",
-    "operasional",
-    "produksi",
-    "desain",
-    "software",
-    "developer",
     "hr",
+    "operasional",
     "logistik",
-    "staff",
-    "kasir",
-    "teknisi",
-    "guru",
+    "customer service",
     "magang",
     "remote",
-    "bandung",
-    "surabaya",
-    "yogyakarta",
-    "bali",
-    "medan",
 )
 
 
@@ -162,6 +157,7 @@ def extract_glints_jobs(
         else:
             raw_url = f"https://glints.com/id/opportunities/jobs/{_slugify(title)}/{ext_id}"
 
+        raw_desc = str(job.get("description") or job.get("jobDescription") or "").strip() or None
         posted_at = raw_ts[:10] if len(raw_ts) >= 10 else None
         out.append(
             NormalizedVacancy(
@@ -171,6 +167,7 @@ def extract_glints_jobs(
                 workplace_type=workplace,
                 employment_type=employment,
                 tags=tags,
+                description=raw_desc,
                 posted_at=posted_at,
                 source_provider="glints",
                 external_id=ext_id,
@@ -277,19 +274,17 @@ def _parse_glints_salary(raw: Any) -> tuple[int | None, int | None, str | None, 
 
 
 def _collect_glints_tags(job: dict[str, Any], company_obj: dict[str, Any]) -> list[str]:
+    # Exclude company industry and job-category labels because they poison ATS skill overlap and category inference.
+    del company_obj
     candidates: list[str] = []
-    industry = company_obj.get("industry")
-    if isinstance(industry, dict):
-        candidates.append(str(industry.get("name") or ""))
-    cat = job.get("hierarchicalJobCategory")
-    if isinstance(cat, dict):
-        candidates.append(str(cat.get("name") or ""))
     skills = job.get("skills")
     if isinstance(skills, list):
         for skill in skills:
             if isinstance(skill, dict):
                 nested = skill.get("skill") if isinstance(skill.get("skill"), dict) else skill
                 candidates.append(str(nested.get("name") or ""))
+            elif isinstance(skill, str):
+                candidates.append(skill)
 
     tags: list[str] = []
     seen: set[str] = set()

@@ -24,18 +24,44 @@ def test_detects_http_blocks_and_captcha_markers_fail_fast() -> None:
         detect_block_or_captcha(200, "<html>Please verify you are human via g-recaptcha</html>")
         is not None
     )
+    # Normal app pages and JSON payloads mentioning captcha widgets must not false-positive.
+    assert (
+        detect_block_or_captcha(
+            200,
+            '<html><script id="__NEXT_DATA__">{"captcha":"g-recaptcha"}</script></html>',
+        )
+        is None
+    )
+    assert (
+        detect_block_or_captcha(
+            200,
+            '{"message":"uses g-recaptcha on apply modal"}',
+            content_type="application/json",
+        )
+        is None
+    )
     assert detect_block_or_captcha(200, "<html><h1>Open Roles</h1></html>") is None
 
 
 @pytest.mark.asyncio
-async def test_circuit_breaker_opens_on_block_and_skips_domain() -> None:
-    guard = DomainGuard(rate_limit_rps=100.0, cooldown_seconds=3600)
+async def test_circuit_breaker_opens_after_consecutive_blocks_and_resets_on_ok() -> None:
+    guard = DomainGuard(rate_limit_rps=100.0, cooldown_seconds=3600, failure_threshold=2)
     url = "https://protected-portal.example/jobs"
 
     await guard.acquire(url)
     with pytest.raises(BlockedSourceError):
         guard.inspect_response(url, 403, "Cloudflare Access Denied")
+    assert guard.is_open("protected-portal.example") is False
 
+    # A clean response resets the consecutive failure counter.
+    guard.inspect_response(url, 200, "<html><h1>Open Roles</h1></html>")
+
+    with pytest.raises(BlockedSourceError):
+        guard.inspect_response(url, 403, "Cloudflare Access Denied")
+    assert guard.is_open("protected-portal.example") is False
+
+    with pytest.raises(BlockedSourceError):
+        guard.inspect_response(url, 403, "Cloudflare Access Denied")
     assert guard.is_open("protected-portal.example") is True
 
     # Next acquire must fail fast without hitting network.

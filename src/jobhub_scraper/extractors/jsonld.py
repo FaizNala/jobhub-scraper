@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import json
 import re
 from typing import Any
@@ -18,6 +19,15 @@ _PERIOD_MAP = {
     "HOUR": "hourly",
 }
 
+_EMP_TYPE_MAP = {
+    "FULL_TIME": "Full-time",
+    "PART_TIME": "Part-time",
+    "CONTRACTOR": "Contract",
+    "TEMPORARY": "Contract",
+    "INTERN": "Internship",
+    "FREELANCE": "Contract",
+}
+
 
 def extract_job_postings_from_html(
     html: str, page_url: str, provider: str
@@ -31,7 +41,8 @@ def extract_job_postings_from_html(
         if not raw_text:
             continue
         try:
-            parsed = json.loads(raw_text)
+            # Allow raw newlines/control characters inside JSON-LD description strings.
+            parsed = json.loads(raw_text, strict=False)
         except json.JSONDecodeError:
             continue
 
@@ -89,19 +100,22 @@ def _map_job_posting(
         ext_id = hashlib.sha256(f"{company}|{title}|{url_val or ''}".encode("utf-8")).hexdigest()[:16]
 
     location, country_code = _parse_job_location(node.get("jobLocation"))
+    if not location:
+        location, req_cc = _parse_applicant_location(node.get("applicantLocationRequirements"))
+        if country_code is None:
+            country_code = req_cc
+
     job_loc_type = str(node.get("jobLocationType") or "").upper()
     workplace_type = "Remote" if "TELECOMMUTE" in job_loc_type else ""
     if workplace_type == "Remote" and not location:
         location = "Worldwide"
 
-    raw_emp = node.get("employmentType")
-    if isinstance(raw_emp, list):
-        emp_type = str(raw_emp[0] if raw_emp else "")
-    else:
-        emp_type = str(raw_emp or "")
-
+    emp_type = _parse_employment_type(node.get("employmentType"))
     salary_min, salary_max, salary_cur, salary_period = _parse_base_salary(node.get("baseSalary"))
-    desc = str(node.get("description") or "").strip() or None
+
+    raw_desc = str(node.get("description") or "").strip()
+    desc = html_lib.unescape(raw_desc) if ("&lt;" in raw_desc and "&gt;" in raw_desc) else raw_desc
+    requirements = _extract_jsonld_requirements(node)
     date_posted = str(node.get("datePosted") or "").strip()[:10] or None
 
     return NormalizedVacancy(
@@ -110,7 +124,8 @@ def _map_job_posting(
         location=location or "Worldwide",
         workplace_type=workplace_type,
         employment_type=emp_type,
-        description=desc,
+        description=desc or None,
+        requirements=requirements,
         posted_at=date_posted,
         source_provider=provider,
         external_id=ext_id,
@@ -123,27 +138,90 @@ def _map_job_posting(
     )
 
 
+def _parse_employment_type(raw_emp: Any) -> str:
+    if isinstance(raw_emp, list):
+        raw_emp = raw_emp[0] if raw_emp else ""
+    text = str(raw_emp or "").strip()
+    if not text:
+        return ""
+    mapped = _EMP_TYPE_MAP.get(text.upper())
+    return mapped if mapped is not None else text
+
+
+def _extract_jsonld_requirements(node: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for field in ("qualifications", "skills", "experienceRequirements", "educationRequirements"):
+        val = node.get(field)
+        items = val if isinstance(val, list) else ([val] if val is not None else [])
+        for entry in items:
+            text = ""
+            if isinstance(entry, str):
+                text = entry.strip()
+            elif isinstance(entry, dict):
+                text = str(
+                    entry.get("name")
+                    or entry.get("description")
+                    or entry.get("credentialCategory")
+                    or ""
+                ).strip()
+            if not text or len(text) > 200:
+                continue
+            key = text.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+            if len(out) >= 10:
+                return out
+    return out
+
+
 def _parse_job_location(raw_loc: Any) -> tuple[str, str | None]:
-    if isinstance(raw_loc, list):
-        raw_loc = raw_loc[0] if raw_loc else None
-    if not isinstance(raw_loc, dict):
-        return "", None
+    locs = raw_loc if isinstance(raw_loc, list) else ([raw_loc] if raw_loc else [])
+    labels: list[str] = []
+    country_code: str | None = None
 
-    addr = raw_loc.get("address")
-    if not isinstance(addr, dict):
-        return "", None
+    for item in locs:
+        if not isinstance(item, dict):
+            continue
+        addr = item.get("address")
+        if not isinstance(addr, dict):
+            continue
 
-    locality = str(addr.get("addressLocality") or "").strip()
-    region = str(addr.get("addressRegion") or "").strip()
-    country_raw = addr.get("addressCountry")
-    if isinstance(country_raw, dict):
-        country_raw = country_raw.get("name")
-    country_str = str(country_raw or "").strip()
+        locality = str(addr.get("addressLocality") or "").strip()
+        region = str(addr.get("addressRegion") or "").strip()
+        country_raw = addr.get("addressCountry")
+        if isinstance(country_raw, dict):
+            country_raw = country_raw.get("name")
+        country_str = str(country_raw or "").strip()
 
-    parts = [p for p in (locality, region, country_str) if p]
-    deduped_parts = list(dict.fromkeys(parts))
-    cc = country_str.upper() if len(country_str) == 2 and country_str.isalpha() else None
-    return ", ".join(deduped_parts), cc
+        parts = [p for p in (locality, region, country_str) if p]
+        deduped_parts = list(dict.fromkeys(parts))
+        if deduped_parts:
+            labels.append(", ".join(deduped_parts))
+        if country_code is None and len(country_str) == 2 and country_str.isalpha():
+            country_code = country_str.upper()
+
+    if not labels:
+        return "", country_code
+    unique_labels = list(dict.fromkeys(labels))
+    return unique_labels[0] if len(unique_labels) == 1 else "; ".join(unique_labels[:3]), country_code
+
+
+def _parse_applicant_location(raw_req: Any) -> tuple[str, str | None]:
+    reqs = raw_req if isinstance(raw_req, list) else ([raw_req] if raw_req else [])
+    for item in reqs:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if name:
+                cc = name.upper() if len(name) == 2 and name.isalpha() else None
+                return name, cc
+        elif isinstance(item, str) and item.strip():
+            name = item.strip()
+            cc = name.upper() if len(name) == 2 and name.isalpha() else None
+            return name, cc
+    return "", None
 
 
 def _parse_base_salary(
@@ -154,6 +232,11 @@ def _parse_base_salary(
 
     currency = str(raw_salary.get("currency") or "").strip().upper() or None
     val_node = raw_salary.get("value")
+    if isinstance(val_node, (int, float, str)):
+        single = _to_positive_int(val_node)
+        if single is None or currency is None:
+            return None, None, None, None
+        return single, None, currency, None
     if not isinstance(val_node, dict):
         return None, None, currency, None
 

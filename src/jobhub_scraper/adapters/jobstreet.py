@@ -73,7 +73,8 @@ class JobStreetAdapter:
 def _build_search_url(query: str) -> str:
     if not query:
         return _JOBSTREET_BROAD_URL
-    slug = _SLUG_NON_ALNUM_RE.sub("-", query.lower()).strip("-")
+    first_clause = re.split(r"[,;|]", query)[0].strip()
+    slug = _SLUG_NON_ALNUM_RE.sub("-", first_clause.lower()).strip("-")
     if not slug:
         return _JOBSTREET_BROAD_URL
     return f"https://id.jobstreet.com/id/{slug}-jobs"
@@ -246,33 +247,9 @@ def _parse_salary_label(label: str) -> tuple[int | None, int | None, str | None,
 
 
 def _collect_tags(classifications: Any) -> list[str]:
-    if not isinstance(classifications, list):
-        return []
-    candidates: list[str] = []
-    for entry in classifications:
-        if not isinstance(entry, dict):
-            continue
-        cls = entry.get("classification")
-        sub = entry.get("subclassification")
-        if isinstance(cls, dict):
-            candidates.append(str(cls.get("description") or ""))
-        if isinstance(sub, dict):
-            candidates.append(str(sub.get("description") or ""))
-
-    tags: list[str] = []
-    seen: set[str] = set()
-    for raw_tag in candidates:
-        cleaned = raw_tag.strip()
-        if not cleaned or len(cleaned) > 24:
-            continue
-        key = cleaned.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        tags.append(cleaned)
-        if len(tags) >= 4:
-            break
-    return tags
+    # Omit broad industry classifications from tags so category/ATS scoring relies on real job skills.
+    del classifications
+    return []
 
 
 def _parse_jobstreet_datetime(raw: str) -> datetime | None:

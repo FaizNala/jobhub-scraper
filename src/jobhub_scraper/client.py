@@ -171,25 +171,37 @@ class JobHubClient:
         chunk_size = max(1, min(100, batch_size))
         byte_budget = max(512, int(max_payload_bytes))
         total_hydrated = 0
+        first_err: Exception | None = None
 
         for body in self._iter_wrapped_chunks("updates", update_items, chunk_size, byte_budget):
-            res = await self._request_with_retry(
-                "POST",
-                "/api/v1/internal/scraper/hydrate",
-                sign_bytes=body,
-                content=body,
-            )
-            data = res.json().get("data") or {}
-            total_hydrated += int(data.get("hydrated", 0))
+            try:
+                res = await self._request_with_retry(
+                    "POST",
+                    "/api/v1/internal/scraper/hydrate",
+                    sign_bytes=body,
+                    content=body,
+                )
+                data = res.json().get("data") or {}
+                total_hydrated += int(data.get("hydrated", 0))
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
 
+        # Flush failure classifications even if an updates batch failed so retry backoff still advances.
         for body in self._iter_wrapped_chunks("failures", failure_items, 100, byte_budget):
-            await self._request_with_retry(
-                "POST",
-                "/api/v1/internal/scraper/hydrate",
-                sign_bytes=body,
-                content=body,
-            )
+            try:
+                await self._request_with_retry(
+                    "POST",
+                    "/api/v1/internal/scraper/hydrate",
+                    sign_bytes=body,
+                    content=body,
+                )
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
 
+        if first_err is not None:
+            raise first_err
         return total_hydrated
 
     def _iter_wrapped_chunks(

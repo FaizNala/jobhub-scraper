@@ -115,7 +115,8 @@ class ScraplingClient:
         return self._inspect_and_wrap(url, res)
 
     def _inspect_and_wrap(self, url: str, res: Any) -> FetchResult:
-        status = int(getattr(res, "status_code", 200) or 200)
+        raw_status = getattr(res, "status_code", None)
+        status = int(raw_status) if raw_status is not None else 0
         text = getattr(res, "text", None)
         if not isinstance(text, str):
             raw_body = getattr(res, "content", b"")
@@ -124,6 +125,12 @@ class ScraplingClient:
             else:
                 text = str(raw_body or "")
 
+        content_type = ""
+        headers = getattr(res, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            content_type = str(headers.get("content-type") or headers.get("Content-Type") or "")
+
         final_url = str(getattr(res, "url", "") or url)
-        self.guard.inspect_response(url, status, text)
+        # Inspect post-redirect domain so third-party redirects do not trip the origin breaker.
+        self.guard.inspect_response(final_url, status, text, content_type=content_type)
         return FetchResult(url=final_url, status_code=status, text=text)

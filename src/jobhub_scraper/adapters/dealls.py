@@ -183,11 +183,18 @@ def extract_dealls_docs(
         workplace = _map_workplace(doc.get("workplaceType"))
         employment = _map_employment(doc.get("employmentTypes"))
 
+        # Keep tags focused on real skills rather than broad company sectors.
         tags: list[str] = []
-        sector = str(company_obj.get("sector") or "").strip()
-        if sector and len(sector) <= 24:
-            tags.append(sector)
+        raw_skills = doc.get("skills")
+        if isinstance(raw_skills, list):
+            for s in raw_skills:
+                name = str(s.get("name") if isinstance(s, dict) else s).strip()
+                if name and len(name) <= 24:
+                    tags.append(name)
+                    if len(tags) >= 4:
+                        break
 
+        raw_desc = str(doc.get("description") or doc.get("jobDescription") or "").strip() or None
         sal_min, sal_max, sal_cur, sal_period = _parse_dealls_salary(doc.get("salaryRange"))
         slug = str(doc.get("slug") or ext_id).strip()
         comp_slug = str(company_obj.get("slug") or "").strip()
@@ -206,6 +213,7 @@ def extract_dealls_docs(
                 workplace_type=workplace,
                 employment_type=employment,
                 tags=tags,
+                description=raw_desc,
                 posted_at=posted_at,
                 source_provider="dealls",
                 external_id=ext_id,

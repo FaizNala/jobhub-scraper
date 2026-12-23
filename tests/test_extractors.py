@@ -369,7 +369,7 @@ def test_extract_glints_jobs_parses_umkm_location_salary_and_freshness() -> None
     assert job.salary_currency == "IDR"
     assert job.salary_period == "monthly"
     assert job.raw_url == "https://glints.com/id/opportunities/jobs/kasir-toko/11111111-1111-1111-1111-111111111111"
-    assert job.tags == ["Food & Beverage", "Retail Operations"]
+    assert job.tags == []
 
 
 def test_extract_techinasia_jobs_parses_idr_salary_and_freshness() -> None:
@@ -615,4 +615,248 @@ async def test_hydrate_batch_classifies_permanent_and_transient_failures() -> No
     assert errors == 3
     assert [u.id for u in client.pushed_updates] == [4]
     failure_map = {f.id: f.permanent for f in client.pushed_failures}
-    assert failure_map == {1: True, 2: True, 3: False}
+    assert failure_map == {1: False, 2: True, 3: False}
+
+
+def test_scraper_tag_hygiene_query_filtering_and_nextdata_hydration() -> None:
+    from jobhub_scraper.adapters.jobstreet import _build_search_url
+
+    assert _build_search_url("Software Engineer, Fullstack Developer") == "https://id.jobstreet.com/id/software-engineer-jobs"
+
+    glints_data = {
+        "props": {
+            "pageProps": {
+                "initialJobs": {
+                    "jobsInPage": [
+                        {
+                            "id": "g-99",
+                            "status": "OPEN",
+                            "title": "Maintenance Bangunan (Daily Worker)",
+                            "company": {"name": "PT Test", "industry": {"name": "IT"}},
+                            "hierarchicalJobCategory": {"name": "Maintenance Engineer"},
+                            "skills": [{"skill": {"name": "Plumbing"}}],
+                            "updatedAt": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ]
+                }
+            }
+        }
+    }
+    glints_jobs = extract_glints_jobs(glints_data)
+    assert len(glints_jobs) == 1
+    assert glints_jobs[0].tags == ["Plumbing"]
+
+    ref_now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    future_exp = int(ref_now.timestamp()) + 86_400 * 30
+    rsc_rows = [
+        {
+            "id": "kh-swe",
+            "employerId": "e1",
+            "title": "Backend Engineer",
+            "companyName": "TechCo",
+            "industryName": "Construction",
+            "workplaceType": "Remote",
+            "createdAt": "2026-12-15 10:00:00",
+            "expiresAt": future_exp,
+            "skills": ["Go", "PostgreSQL"],
+        },
+        {
+            "id": "kh-satpam",
+            "employerId": "e2",
+            "title": "Satpam",
+            "companyName": "GuardCo",
+            "industryName": "IT",
+            "createdAt": "2026-12-15 10:00:00",
+            "expiresAt": future_exp,
+        },
+    ]
+    escaped = json.dumps(json.dumps({"jobs": rsc_rows}))[1:-1]
+    kh_html = f'<script>self.__next_f.push([1,"{escaped}"])</script>'
+    kh_filtered = extract_karirhub_jobs(kh_html, max_age_days=30, now=ref_now, query="backend engineer")
+    assert len(kh_filtered) == 1
+    assert kh_filtered[0].external_id == "kh-swe"
+    assert kh_filtered[0].workplace_type == "Remote"
+    assert kh_filtered[0].tags == ["Go", "PostgreSQL"]
+
+    dealls_html = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps({
+            "props": {
+                "pageProps": {
+                    "job": {
+                        "description": "Build and scale distributed backend APIs with Go, PostgreSQL, and clean automated testing across microservices."
+                    }
+                }
+            }
+        })
+        + "</script>"
+    )
+    d_desc, _ = extract_detail_description("dealls", dealls_html, "https://dealls.com/loker/swe")
+    assert d_desc is not None and "distributed backend APIs" in d_desc
+
+
+def test_hydrator_scoped_lookup_rsc_jobstreet_redux_and_karirhub_raw_url() -> None:
+    # 1. Karirhub keeps its own detail URL instead of overwriting with external platformLink.
+    ref_now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    future_exp = int(ref_now.timestamp()) + 86_400 * 30
+    rsc_rows = [
+        {
+            "id": "kh-ext-1",
+            "employerId": "e1",
+            "title": "Store Supervisor",
+            "companyName": "Kopi Nusantara",
+            "platformLink": "https://external-blocked.example/jobs/999",
+            "createdAt": "2026-12-15 10:00:00",
+            "expiresAt": future_exp,
+        }
+    ]
+    kh_list_html = f'<script>self.__next_f.push([1,"{json.dumps(json.dumps({"jobs": rsc_rows}))[1:-1]}"])</script>'
+    kh_items = extract_karirhub_jobs(kh_list_html, max_age_days=30, now=ref_now)
+    assert kh_items[0].raw_url == "https://karirhub.kemnaker.go.id/lowongan-dalam-negeri/lowongan/kh-ext-1"
+
+    # 2. Karirhub detail RSC extraction matches the target job id.
+    detail_rsc = json.dumps(
+        {
+            "id": "kh-ext-1",
+            "employerId": "e1",
+            "description": "Mengelola operasional toko harian, jadwal barista, serta laporan kas bulanan.",
+        }
+    )
+    kh_detail_html = f'<script>self.__next_f.push([1,"{json.dumps(detail_rsc)[1:-1]}"])</script>'
+    kh_desc, _ = extract_detail_description("karirhub", kh_detail_html, kh_items[0].raw_url, external_id="kh-ext-1")
+    assert kh_desc is not None and "operasional toko harian" in kh_desc
+
+    # 3. Scoped __NEXT_DATA__ ignores company/seo/similarJobs descriptions.
+    scoped_next = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps(
+            {
+                "props": {
+                    "pageProps": {
+                        "seo": {"description": "SEO meta description that should never be picked as the job description."},
+                        "company": {"description": "Company boilerplate overview that should never be picked as the job body."},
+                        "similarJobs": [{"description": "Unrelated similar job description that must be ignored completely."}],
+                        "job": {
+                            "id": "real-job-7",
+                            "description": "Design and maintain PostgreSQL schemas and scalable Go backend services.",
+                        },
+                    }
+                }
+            }
+        )
+        + "</script>"
+    )
+    g_desc, _ = extract_detail_description("glints", scoped_next, "https://glints.com/id/job/real-job-7", external_id="real-job-7")
+    assert g_desc is not None and "PostgreSQL schemas" in g_desc
+
+    # 4. JobStreet SEEK_REDUX_DATA fallback works when CSS selector is absent.
+    redux_detail = {
+        "jobdetails": {
+            "result": {
+                "job": {
+                    "content": "<p>Menangani pembukuan bulanan, pajak PPh 21, dan rekonsiliasi bank.</p>"
+                }
+            }
+        }
+    }
+    js_html = f"<script>window.SEEK_REDUX_DATA = {json.dumps(redux_detail)};</script>"
+    js_desc, _ = extract_detail_description("jobstreet", js_html, "https://id.jobstreet.com/id/job/123")
+    assert js_desc is not None and "rekonsiliasi bank" in js_desc
+
+
+def test_hydrator_workday_cxs_json_and_circuit_breaker_is_transient() -> None:
+    from jobhub_scraper.hydrator import _plain_length, _workday_cxs_url
+
+    assert (
+        _workday_cxs_url("https://unilever.wd3.myworkdayjobs.com/en-US/Unilever_Experienced_Professionals/job/Jakarta/Analyst_R-123")
+        == "https://unilever.wd3.myworkdayjobs.com/wday/cxs/unilever/Unilever_Experienced_Professionals/job/Jakarta/Analyst_R-123"
+    )
+    cxs_json = json.dumps(
+        {
+            "jobPostingInfo": {
+                "jobDescription": "<p>Own demand planning and supply analytics across Indonesia markets.</p>"
+            }
+        }
+    )
+    wd_desc, _ = extract_detail_description("workday", cxs_json, "https://unilever.wd3.myworkdayjobs.com/wday/cxs/unilever/Site/job/1")
+    assert wd_desc is not None and "demand planning" in wd_desc
+
+    # _plain_length strips script/style and unescapes entities.
+    assert _plain_length("<style>.x{color:red;}</style><script>var a=1234567890;</script><p>Hi&nbsp;!</p>") == 4
+
+
+async def test_hydrate_batch_treats_circuit_breaker_as_transient_and_uses_workday_cxs() -> None:
+    seen_urls: list[str] = []
+    candidates = [
+        UnhydratedVacancy(id=10, source_provider="glints", external_id="g10", raw_url="https://glints.com/job/10"),
+        UnhydratedVacancy(
+            id=11,
+            source_provider="workday",
+            external_id="unilever:/job/11",
+            raw_url="https://unilever.wd3.myworkdayjobs.com/en-US/Unilever_Experienced_Professionals/job/Jakarta/Role_11",
+        ),
+    ]
+
+    class _StubFetcher:
+        async def get(self, url: str, params=None) -> FetchResult:
+            seen_urls.append(url)
+            if "glints.com" in url:
+                raise BlockedSourceError("glints.com", 429, "circuit breaker open")
+            return FetchResult(
+                url=url,
+                status_code=200,
+                text=json.dumps({"jobPostingInfo": {"jobDescription": "<p>Lead end-to-end brand analytics and media optimization.</p>"}}),
+            )
+
+    class _StubClient:
+        def __init__(self) -> None:
+            self.pushed_updates = []
+            self.pushed_failures = []
+
+        async def fetch_unhydrated(self, limit: int = 50):
+            return candidates[:limit]
+
+        async def push_hydrations(self, updates, failures=()):
+            self.pushed_updates = list(updates)
+            self.pushed_failures = list(failures)
+            return len(self.pushed_updates)
+
+    client = _StubClient()
+    checked, hydrated, errors = await hydrate_batch(_StubFetcher(), client, limit=10)  # type: ignore[arg-type]
+    assert checked == 2
+    assert hydrated == 1
+    assert errors == 1
+    assert [u.id for u in client.pushed_updates] == [11]
+    assert [(f.id, f.permanent) for f in client.pushed_failures] == [(10, False)]
+    assert any("/wday/cxs/unilever/" in u for u in seen_urls)
+
+
+def test_jsonld_handles_escaped_html_requirements_multi_location_and_emp_type() -> None:
+    html = """
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "JobPosting",
+      "title": "Staff Go Engineer",
+      "hiringOrganization": {"name": "ScaleID"},
+      "employmentType": ["FULL_TIME"],
+      "jobLocationType": "TELECOMMUTE",
+      "applicantLocationRequirements": [{"@type": "Country", "name": "ID"}],
+      "description": "&lt;p&gt;Build distributed services.&lt;/p&gt;",
+      "qualifications": ["5+ years Go", "PostgreSQL internals"],
+      "skills": "Docker, Kubernetes",
+      "baseSalary": {"currency": "USD", "value": 95000}
+    }
+    </script>
+    """
+    jobs = extract_job_postings_from_html(html, "https://scale.id/jobs/go", "career_page")
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.employment_type == "Full-time"
+    assert job.workplace_type == "Remote"
+    assert job.country_code == "ID"
+    assert job.description == "<p>Build distributed services.</p>"
+    assert "5+ years Go" in job.requirements
+    assert "Docker, Kubernetes" in job.requirements
+    assert job.salary_min == 95000
+    assert job.salary_currency == "USD"
