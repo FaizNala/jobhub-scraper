@@ -6,6 +6,10 @@ import logging
 import time
 from dataclasses import dataclass, field
 
+from collections.abc import Callable
+
+from aiohttp import web
+
 from .adapters import (
     CareerJsonLdAdapter,
     DeallsAdapter,
@@ -24,6 +28,7 @@ from .fetchers import ScraplingClient
 from .guardrails import BlockedSourceError, DomainGuard
 from .hydrator import hydrate_batch
 from .models import NormalizedVacancy
+from .server import LiveScoutCoordinator, create_internal_app, is_global_remote_target
 
 logger = logging.getLogger("jobhub_scraper")
 
@@ -88,20 +93,45 @@ async def run_once(
     client: JobHubClient,
     adapters: list[JobAdapter],
     include_feeds: bool = False,
+    is_busy: Callable[[], bool] | None = None,
 ) -> RunReport:
     report = RunReport()
     targets = await client.fetch_due_targets(limit=settings.target_limit)
     ran_adapters: set[str] = set()
 
+    async def _yield_if_busy() -> None:
+        if is_busy is None:
+            return
+        for _ in range(15):
+            if not is_busy():
+                return
+            await asyncio.sleep(0.5)
+
     for target in targets:
+        await _yield_if_busy()
         report.targets_processed += 1
         collected: list[NormalizedVacancy] = []
         errors: list[str] = []
 
+        is_global_remote = is_global_remote_target(target)
         for adapter in adapters:
             if not adapter.supports(target):
                 continue
-            if adapter.name in ("techinasia", "karirhub", "wwr", "career_jsonld"):
+            if is_global_remote and adapter.name in (
+                "kalibrr",
+                "dealls",
+                "glints",
+                "jobstreet",
+                "techinasia",
+                "karirhub",
+                "workday",
+            ):
+                continue
+            if adapter.name == "wwr":
+                # WWR caches its RSS feed in memory and filters per-target, so only skip during broad feed sweeps.
+                if include_feeds:
+                    continue
+            elif adapter.name in ("techinasia", "karirhub", "career_jsonld"):
                 # Broad feed sweeps fetch these unfiltered once; outside feed mode only run once per cycle.
                 if include_feeds or adapter.name in ran_adapters:
                     continue
@@ -145,6 +175,7 @@ async def run_once(
 
         async def _fetch_feed(adapter: JobAdapter) -> list[NormalizedVacancy]:
             async with feed_sem:
+                await _yield_if_busy()
                 try:
                     return await adapter.fetch(None)
                 except Exception as exc:
@@ -242,53 +273,142 @@ async def _run_cli_async(args: argparse.Namespace) -> int:
             if args.command == "daemon":
                 interval = max(60, int(args.interval))
                 feed_interval = max(60, int(args.feed_interval))
+                hydrate_limit = int(args.hydrate_limit)
+                concurrency = int(args.concurrency)
                 last_feed_run = 0.0
-                while True:
-                    run_feeds = should_run_feeds(
-                        bool(args.include_feeds),
-                        last_feed_run,
-                        time.monotonic(),
-                        feed_interval,
-                    )
-                    try:
-                        report = await run_once(
-                            settings,
-                            client,
-                            adapters,
-                            include_feeds=run_feeds,
+                next_cycle_at = time.monotonic()
+                consecutive_failures = 0
+
+                coordinator = LiveScoutCoordinator(settings=settings, guard=guard)
+                runner: web.AppRunner | None = None
+                if not getattr(args, "no_server", False):
+                    is_prod = settings.scraper_env.strip().lower() == "production"
+                    weak_secret = settings.webhook_secret.strip() in ("", "dev-webhook-secret")
+                    if is_prod and weak_secret:
+                        logger.error(
+                            "Refusing to start internal live scout server in production with empty or default SCRAPER_WEBHOOK_SECRET"
                         )
-                        if run_feeds:
-                            last_feed_run = time.monotonic()
-                        hydrated = 0
-                        checked_total = 0
-                        hydrate_errors_total = 0
-                        hydrate_limit = int(args.hydrate_limit)
-                        if hydrate_limit > 0:
-                            for _ in range(5):
+                    else:
+                        app = create_internal_app(coordinator, settings.webhook_secret)
+                        runner = web.AppRunner(app)
+                        await runner.setup()
+                        site = web.TCPSite(runner, settings.server_host, settings.server_port)
+                        await site.start()
+                        logger.info(
+                            "Live scout internal server listening on http://%s:%d",
+                            settings.server_host,
+                            settings.server_port,
+                        )
+
+                try:
+                    while True:
+                        # 1. Prioritize targeted hydration wakes ahead of broad cycles.
+                        hydrate_ids = coordinator.pop_pending_hydrate_ids()
+                        if hydrate_ids:
+                            try:
                                 checked, batch_hydrated, batch_errors = await hydrate_batch(
                                     fetcher,
                                     client,
-                                    limit=hydrate_limit,
-                                    concurrency=int(args.concurrency),
+                                    limit=len(hydrate_ids),
+                                    concurrency=min(4, concurrency),
+                                    ids=hydrate_ids,
+                                    is_busy=coordinator.is_busy,
                                 )
-                                checked_total += checked
-                                hydrated += batch_hydrated
-                                hydrate_errors_total += batch_errors
-                                if checked < hydrate_limit:
-                                    break
-                        logger.info(
-                            "Cycle done: targets=%d feeds=%s upserted=%d hydrate_checked=%d hydrated=%d hydrate_errors=%d errors=%d",
-                            report.targets_processed,
-                            run_feeds,
-                            report.vacancies_upserted,
-                            checked_total,
-                            hydrated,
-                            hydrate_errors_total,
-                            len(report.adapter_errors),
-                        )
-                    except Exception:
-                        logger.exception("Scraper daemon cycle failed")
-                    await asyncio.sleep(interval)
+                                logger.info(
+                                    "Targeted hydrate done: requested=%d checked=%d hydrated=%d errors=%d",
+                                    len(hydrate_ids),
+                                    checked,
+                                    batch_hydrated,
+                                    batch_errors,
+                                )
+                            except Exception:
+                                logger.exception("Targeted hydration cycle failed")
+                            continue
+
+                        now_mono = time.monotonic()
+                        targets_due_in = coordinator.targets_wake_due_in(now_mono)
+                        due_regular = now_mono >= next_cycle_at
+                        due_targets = targets_due_in is not None and targets_due_in <= 0.0
+
+                        if due_regular or due_targets:
+                            coordinator.consume_targets_wake()
+                            run_feeds = due_regular and should_run_feeds(
+                                bool(args.include_feeds),
+                                last_feed_run,
+                                now_mono,
+                                feed_interval,
+                            )
+                            hydrate_rounds = 5 if due_regular else 1
+                            try:
+                                report = await run_once(
+                                    settings,
+                                    client,
+                                    adapters,
+                                    include_feeds=run_feeds,
+                                    is_busy=coordinator.is_busy,
+                                )
+                                if run_feeds:
+                                    last_feed_run = time.monotonic()
+                                hydrated = 0
+                                checked_total = 0
+                                hydrate_errors_total = 0
+                                if hydrate_limit > 0:
+                                    for _ in range(hydrate_rounds):
+                                        checked, batch_hydrated, batch_errors = await hydrate_batch(
+                                            fetcher,
+                                            client,
+                                            limit=hydrate_limit,
+                                            concurrency=concurrency,
+                                            is_busy=coordinator.is_busy,
+                                        )
+                                        checked_total += checked
+                                        hydrated += batch_hydrated
+                                        hydrate_errors_total += batch_errors
+                                        if checked < hydrate_limit or coordinator.has_pending_hydrate():
+                                            break
+                                consecutive_failures = 0
+                                # Advance regular cycle timer only on regular runs so target wakes never starve broad feeds.
+                                if due_regular:
+                                    next_cycle_at = time.monotonic() + interval
+                                logger.info(
+                                    "Cycle done: targets=%d feeds=%s upserted=%d hydrate_checked=%d hydrated=%d hydrate_errors=%d errors=%d",
+                                    report.targets_processed,
+                                    run_feeds,
+                                    report.vacancies_upserted,
+                                    checked_total,
+                                    hydrated,
+                                    hydrate_errors_total,
+                                    len(report.adapter_errors),
+                                )
+                            except Exception:
+                                consecutive_failures += 1
+                                # Short retry backoff avoids sleeping 30m after a cold-start boot race with jobhub-api.
+                                backoff = (10, 30, 60)[min(consecutive_failures - 1, 2)]
+                                next_cycle_at = time.monotonic() + backoff
+                                logger.exception(
+                                    "Scraper daemon cycle failed (attempt=%d); retrying in %ds",
+                                    consecutive_failures,
+                                    backoff,
+                                )
+                            continue
+
+                        wait_timeout = max(0.5, next_cycle_at - now_mono)
+                        if targets_due_in is not None:
+                            wait_timeout = min(wait_timeout, max(0.1, targets_due_in))
+
+                        coordinator.wake_event.clear()
+                        if coordinator.has_pending_hydrate():
+                            continue
+                        try:
+                            await asyncio.wait_for(
+                                coordinator.wake_event.wait(), timeout=wait_timeout
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                finally:
+                    if runner is not None:
+                        await runner.cleanup()
+                    await coordinator.close()
 
     return 0
 
@@ -316,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     daemon_p.add_argument("--include-feeds", action="store_true")
     daemon_p.add_argument("--hydrate-limit", type=int, default=40)
     daemon_p.add_argument("--concurrency", type=int, default=4)
+    daemon_p.add_argument("--no-server", action="store_true")
 
     sub.add_parser("list-adapters", help="Print configured scraper adapters")
 

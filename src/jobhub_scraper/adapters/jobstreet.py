@@ -33,51 +33,144 @@ class JobStreetAdapter:
     def supports(self, target: ScrapeTarget) -> bool:
         return target.country_code is None or target.country_code.upper() == "ID"
 
-    async def fetch(self, target: ScrapeTarget | None = None) -> list[NormalizedVacancy]:
+    async def fetch(
+        self,
+        target: ScrapeTarget | None = None,
+        *,
+        live: bool = False,
+        request_timeout: float | None = None,
+    ) -> list[NormalizedVacancy]:
         query = target.query.strip() if target else ""
-        max_pages = 2 if query else 12
-        base_url = _build_search_url(query)
+        location = target.location.strip() if target else ""
+        max_pages = 1 if live else (2 if query else 12)
+        base_url = _build_search_url(query, location=location)
+        fallback_url = _build_search_url(query, location="")
+        has_city_filter = base_url != fallback_url
         collected: list[NormalizedVacancy] = []
         seen_ids: set[str] = set()
 
         for page in range(1, max_pages + 1):
             params = {"sortmode": "ListedDate", "page": str(page)}
             try:
-                res = await self._fetcher.get(base_url, params=params)
+                res = (
+                    await self._fetcher.get(
+                        base_url, params=params, timeout=request_timeout
+                    )
+                    if request_timeout is not None
+                    else await self._fetcher.get(base_url, params=params)
+                )
                 if res.status_code >= 400:
-                    if page == 1:
-                        raise RuntimeError(f"JobStreet HTTP {res.status_code}")
-                    break
+                    if page == 1 and has_city_filter and res.status_code == 404:
+                        res = (
+                            await self._fetcher.get(
+                                fallback_url, params=params, timeout=request_timeout
+                            )
+                            if request_timeout is not None
+                            else await self._fetcher.get(fallback_url, params=params)
+                        )
+                        base_url = fallback_url
+                        has_city_filter = False
+                    if res.status_code >= 400:
+                        if page == 1:
+                            raise RuntimeError(f"JobStreet HTTP {res.status_code}")
+                        break
             except BlockedSourceError:
                 if page == 1:
                     raise
                 logger.warning("JobStreet blocked at page %d after collecting %d jobs", page, len(collected))
                 break
 
-            raw_jobs = _find_seek_jobs(res.text)
-            if not raw_jobs:
+            batch = extract_jobstreet_jobs(res.text, max_age_days=30) if _find_seek_jobs(res.text) else []
+            if page == 1 and has_city_filter and not batch:
+                try:
+                    fb_res = (
+                        await self._fetcher.get(
+                            fallback_url, params=params, timeout=request_timeout
+                        )
+                        if request_timeout is not None
+                        else await self._fetcher.get(fallback_url, params=params)
+                    )
+                    if fb_res.status_code < 400 and _find_seek_jobs(fb_res.text):
+                        batch = extract_jobstreet_jobs(fb_res.text, max_age_days=30)
+                        base_url = fallback_url
+                        has_city_filter = False
+                except BlockedSourceError:
+                    pass
+
+            if not batch:
                 break
 
-            batch = extract_jobstreet_jobs(res.text, max_age_days=30)
             for item in batch:
                 if item.external_id not in seen_ids:
                     seen_ids.add(item.external_id)
                     collected.append(item)
 
-            if len(batch) == 0:
-                break
-
         return collected
 
 
-def _build_search_url(query: str) -> str:
-    if not query:
-        return _JOBSTREET_BROAD_URL
-    first_clause = re.split(r"[,;|]", query)[0].strip()
-    slug = _SLUG_NON_ALNUM_RE.sub("-", first_clause.lower()).strip("-")
-    if not slug:
-        return _JOBSTREET_BROAD_URL
-    return f"https://id.jobstreet.com/id/{slug}-jobs"
+def _build_search_url(query: str, location: str = "") -> str:
+    base = _JOBSTREET_BROAD_URL
+    if query:
+        first_clause = re.split(r"[,;|]", query)[0].strip()
+        slug = _SLUG_NON_ALNUM_RE.sub("-", first_clause.lower()).strip("-")
+        if slug:
+            base = f"https://id.jobstreet.com/id/{slug}-jobs"
+
+    city_slug = _city_to_jobstreet_slug(location)
+    if city_slug:
+        return f"{base}/in-{city_slug}"
+    return base
+
+
+_JOBSTREET_CITY_ALIASES = {
+    "jogja": "yogyakarta",
+    "jogjakarta": "yogyakarta",
+    "sby": "surabaya",
+    "bdg": "bandung",
+    "jkt": "jakarta",
+    "tangsel": "tangerang selatan",
+    "south tangerang": "tangerang selatan",
+    "jaksel": "jakarta selatan",
+    "south jakarta": "jakarta selatan",
+    "jakpus": "jakarta pusat",
+    "central jakarta": "jakarta pusat",
+    "jakbar": "jakarta barat",
+    "west jakarta": "jakarta barat",
+    "jaktim": "jakarta timur",
+    "east jakarta": "jakarta timur",
+    "jakut": "jakarta utara",
+    "north jakarta": "jakarta utara",
+    "surakarta": "solo",
+}
+_JOBSTREET_NON_CITY = frozenset(
+    {
+        "",
+        "indonesia",
+        "id",
+        "remote",
+        "worldwide",
+        "global",
+        "anywhere",
+        "all",
+        "remote / worldwide",
+        "remote / flexible",
+        "remote (global)",
+    }
+)
+
+
+def _city_to_jobstreet_slug(location: str) -> str:
+    raw = (location or "").strip().lower()
+    if raw in _JOBSTREET_NON_CITY:
+        return ""
+    city = raw.split(",", 1)[0].strip()
+    for prefix in ("kota ", "kab. ", "kabupaten "):
+        if city.startswith(prefix):
+            city = city[len(prefix) :].strip()
+    if city in _JOBSTREET_NON_CITY:
+        return ""
+    city = _JOBSTREET_CITY_ALIASES.get(city, city)
+    return _SLUG_NON_ALNUM_RE.sub("-", city).strip("-")
 
 
 def _find_seek_jobs(html: str) -> list[dict[str, Any]]:

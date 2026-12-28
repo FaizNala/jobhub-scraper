@@ -138,3 +138,34 @@ def test_should_run_feeds_respects_feed_interval() -> None:
     assert should_run_feeds(True, 0.0, 1000.0, 14400) is True
     assert should_run_feeds(True, 1000.0, 2800.0, 14400) is False
     assert should_run_feeds(True, 1000.0, 15400.0, 14400) is True
+
+
+@pytest.mark.asyncio
+async def test_run_once_skips_id_only_adapters_for_global_remote_target() -> None:
+    calls: list[str] = []
+
+    class _NamedAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def supports(self, target: ScrapeTarget) -> bool:
+            return True
+
+        async def fetch(self, target: ScrapeTarget | None = None) -> list[NormalizedVacancy]:
+            calls.append(self.name)
+            return []
+
+    target = ScrapeTarget(
+        id=99,
+        query="golang",
+        location="Worldwide",
+        country_code=None,
+        workplace_type="Remote",
+    )
+    client = _FakeClient([target])
+    adapters = [
+        _NamedAdapter(n)
+        for n in ("kalibrr", "dealls", "glints", "jobstreet", "techinasia", "karirhub", "workday", "wwr")
+    ]
+    await run_once(settings=ScraperSettings(), client=client, adapters=adapters)  # type: ignore[arg-type]
+    assert calls == ["wwr"]

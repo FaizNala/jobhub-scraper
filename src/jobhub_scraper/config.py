@@ -22,6 +22,15 @@ class ScraperSettings(BaseSettings):
         default="./data/adaptive.db", alias="SCRAPER_ADAPTIVE_STORAGE_PATH"
     )
     career_urls_raw: str = Field(default="", alias="SCRAPER_CAREER_URLS")
+    scraper_env: str = Field(default="development", alias="SCRAPER_ENV")
+    server_host: str = Field(default="0.0.0.0", alias="SCRAPER_SERVER_HOST")
+    server_port: int = Field(default=8090, alias="SCRAPER_SERVER_PORT")
+    live_timeout_seconds: float = Field(default=6.5, alias="SCRAPER_LIVE_TIMEOUT_SECONDS")
+    live_request_timeout_seconds: float = Field(
+        default=4.5, alias="SCRAPER_LIVE_REQUEST_TIMEOUT_SECONDS"
+    )
+    live_max_concurrent: int = Field(default=2, alias="SCRAPER_LIVE_MAX_CONCURRENT")
+    live_cache_ttl_seconds: int = Field(default=600, alias="SCRAPER_LIVE_CACHE_TTL_SECONDS")
 
     @field_validator("api_url")
     @classmethod

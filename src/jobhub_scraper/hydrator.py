@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import html as html_lib
+import ipaddress
 import json
 import logging
 import re
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 from .client import JobHubClient
@@ -244,14 +246,94 @@ def _find_description_field(
     return None
 
 
+def _is_safe_public_url(raw_url: str) -> bool:
+    """Reject non-HTTP(S), localhost, single-label Docker service names, and private/metadata IPs."""
+    url = (raw_url or "").strip()
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        )
+    except ValueError:
+        # Domain names must contain at least one dot to block internal Docker service names.
+        return "." in host
+
+
+async def hydrate_single_url(
+    fetcher: ScraplingClient,
+    provider: str,
+    raw_url: str,
+    external_id: str = "",
+    timeout: float = 3.0,
+) -> tuple[str | None, list[str], bool]:
+    """Fetch and parse a single vacancy detail page with a tight timeout.
+
+    Returns (description, requirements, permanent_failure).
+    """
+    url = (raw_url or "").strip()
+    if not _is_safe_public_url(url):
+        logger.warning("Blocked unsafe hydration URL (%s): %s", provider, url)
+        return None, [], True
+
+    fetch_url = url
+    if provider.strip().lower() == "workday":
+        cxs_url = _workday_cxs_url(url)
+        if cxs_url:
+            fetch_url = cxs_url
+
+    try:
+        res = await fetcher.get(fetch_url, timeout=timeout)
+        if res.status_code in _PERMANENT_STATUS_CODES:
+            return None, [], True
+        if res.status_code >= 400:
+            return None, [], False
+
+        desc, reqs = extract_detail_description(
+            provider,
+            res.text,
+            fetch_url,
+            external_id=external_id,
+        )
+        if desc and _plain_length(desc) >= _MIN_DESC_PLAIN_CHARS:
+            return desc[:16_000], reqs, False
+        return None, [], False
+    except BlockedSourceError as exc:
+        return None, [], exc.status_code in _PERMANENT_STATUS_CODES
+    except Exception as exc:
+        logger.warning("Single detail hydrate failed (%s) %s: %s", provider, fetch_url, exc)
+        return None, [], False
+
+
 async def hydrate_batch(
     fetcher: ScraplingClient,
     client: JobHubClient,
     limit: int = 50,
     concurrency: int = 4,
+    ids: list[int] | None = None,
+    is_busy: Callable[[], bool] | None = None,
 ) -> tuple[int, int, int]:
     """Fetch detail pages concurrently across domains and report successes or classified failures."""
-    candidates = await client.fetch_unhydrated(limit=limit)
+    candidates = (
+        await client.fetch_unhydrated(limit=limit, ids=ids)
+        if ids
+        else await client.fetch_unhydrated(limit=limit)
+    )
     if not candidates:
         return 0, 0, 0
 
@@ -261,7 +343,8 @@ async def hydrate_batch(
         cand: UnhydratedVacancy,
     ) -> tuple[HydrationUpdate | None, HydrationFailure | None, bool]:
         url = cand.raw_url.strip()
-        if not url.lower().startswith(("https://", "http://")):
+        if not _is_safe_public_url(url):
+            logger.warning("Blocked unsafe hydration URL id=%d (%s): %s", cand.id, cand.source_provider, url)
             return None, HydrationFailure(id=cand.id, permanent=True), True
 
         fetch_url = url
@@ -271,6 +354,11 @@ async def hydrate_batch(
                 fetch_url = cxs_url
 
         async with sem:
+            if is_busy is not None:
+                for _ in range(15):
+                    if not is_busy():
+                        break
+                    await asyncio.sleep(0.5)
             try:
                 res = await fetcher.get(fetch_url)
                 if res.status_code in _PERMANENT_STATUS_CODES:

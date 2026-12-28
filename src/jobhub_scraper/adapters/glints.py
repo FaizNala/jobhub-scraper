@@ -40,6 +40,57 @@ _GLINTS_BROAD_KEYWORDS: tuple[str, ...] = (
 )
 
 
+_GLINTS_NON_CITY = frozenset({
+    "",
+    "indonesia",
+    "id",
+    "remote",
+    "worldwide",
+    "global",
+    "anywhere",
+    "all",
+    "remote / worldwide",
+    "remote / flexible",
+    "remote (global)",
+})
+_GLINTS_CITY_ALIASES = {
+    "jogja": "Yogyakarta",
+    "jogjakarta": "Yogyakarta",
+    "sby": "Surabaya",
+    "bdg": "Bandung",
+    "jkt": "Jakarta",
+    "tangsel": "Tangerang Selatan",
+    "south tangerang": "Tangerang Selatan",
+    "jaksel": "Jakarta Selatan",
+    "south jakarta": "Jakarta Selatan",
+    "jakpus": "Jakarta Pusat",
+    "central jakarta": "Jakarta Pusat",
+    "jakbar": "Jakarta Barat",
+    "west jakarta": "Jakarta Barat",
+    "jaktim": "Jakarta Timur",
+    "east jakarta": "Jakarta Timur",
+    "jakut": "Jakarta Utara",
+    "north jakarta": "Jakarta Utara",
+    "surakarta": "Solo",
+}
+
+
+def _normalize_glints_location(raw_loc: str) -> str:
+    raw = (raw_loc or "").strip()
+    if raw.lower() in _GLINTS_NON_CITY:
+        return "All Cities/Provinces"
+    city = raw.split(",", 1)[0].strip()
+    city_lower = city.lower()
+    for prefix in ("kota ", "kab. ", "kabupaten "):
+        if city_lower.startswith(prefix):
+            city = city[len(prefix) :].strip()
+            city_lower = city.lower()
+            break
+    if city_lower in _GLINTS_NON_CITY:
+        return "All Cities/Provinces"
+    return _GLINTS_CITY_ALIASES.get(city_lower, city)
+
+
 class GlintsAdapter:
     """Extracts fresh Indonesian UMKM, retail, startup, and corporate jobs from Glints SSR."""
 
@@ -51,24 +102,44 @@ class GlintsAdapter:
     def supports(self, target: ScrapeTarget) -> bool:
         return target.country_code is None or target.country_code.upper() == "ID"
 
-    async def fetch(self, target: ScrapeTarget | None = None) -> list[NormalizedVacancy]:
+    async def fetch(
+        self,
+        target: ScrapeTarget | None = None,
+        *,
+        live: bool = False,
+        request_timeout: float | None = None,
+    ) -> list[NormalizedVacancy]:
+        if live and (target is None or not target.query.strip()):
+            return []
         keywords: tuple[str, ...] = (
             (target.query.strip(),) if (target and target.query.strip()) else _GLINTS_BROAD_KEYWORDS
         )
         collected: list[NormalizedVacancy] = []
         seen_ids: set[str] = set()
 
+        location_name = (
+            _normalize_glints_location(target.location)
+            if (target and target.location)
+            else "All Cities/Provinces"
+        )
+
         for idx, kw in enumerate(keywords):
             params: dict[str, str] = {
                 "country": "ID",
-                "locationName": "All Cities/Provinces",
+                "locationName": location_name,
                 "sortBy": "LATEST",
             }
             if kw:
                 params["keyword"] = kw
 
             try:
-                res = await self._fetcher.get(_GLINTS_EXPLORE_URL, params=params)
+                res = (
+                    await self._fetcher.get(
+                        _GLINTS_EXPLORE_URL, params=params, timeout=request_timeout
+                    )
+                    if request_timeout is not None
+                    else await self._fetcher.get(_GLINTS_EXPLORE_URL, params=params)
+                )
                 if res.status_code >= 400:
                     raise RuntimeError(f"Glints HTTP {res.status_code}")
             except BlockedSourceError:

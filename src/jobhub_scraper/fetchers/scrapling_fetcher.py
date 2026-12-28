@@ -78,25 +78,32 @@ class ScraplingClient:
             self._session = None
 
     async def get(
-        self, url: str, params: dict[str, str] | None = None
+        self,
+        url: str,
+        params: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> FetchResult:
         await self.guard.acquire(url)
         headers = {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
         }
+        req_timeout = max(1, int(round(timeout))) if timeout is not None else self.timeout
         session = self._ensure_session()
         res = await session.get(
             url,
             params=params,
             headers=headers,
-            timeout=self.timeout,
+            timeout=req_timeout,
             allow_redirects=True,
         )
         return self._inspect_and_wrap(url, res)
 
     async def post_json(
-        self, url: str, payload: dict[str, Any]
+        self,
+        url: str,
+        payload: dict[str, Any],
+        timeout: float | None = None,
     ) -> FetchResult:
         await self.guard.acquire(url)
         headers = {
@@ -104,12 +111,13 @@ class ScraplingClient:
             "Content-Type": "application/json",
             "Accept-Language": "en-US,en;q=0.9",
         }
+        req_timeout = max(1, int(round(timeout))) if timeout is not None else self.timeout
         session = self._ensure_session()
         res = await session.post(
             url,
             json=payload,
             headers=headers,
-            timeout=self.timeout,
+            timeout=req_timeout,
             allow_redirects=True,
         )
         return self._inspect_and_wrap(url, res)
