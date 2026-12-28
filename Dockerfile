@@ -8,7 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SCRAPER_INCLUDE_FEEDS=true \
     SCRAPER_HYDRATE_LIMIT=40 \
     SCRAPER_CONCURRENCY=4 \
-    SCRAPER_ADAPTIVE_STORAGE_PATH=/app/data/adaptive.db
+    SCRAPER_ADAPTIVE_STORAGE_PATH=/app/data/adaptive.db \
+    SCRAPER_SERVER_HOST=0.0.0.0 \
+    SCRAPER_SERVER_PORT=8090 \
+    SCRAPER_ENV=production
 
 WORKDIR /app
 
@@ -33,7 +36,12 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && mkdir -p /app/data \
     && chown -R scraper:scraper /app
 
+EXPOSE 8090
+
 USER scraper
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3)" || exit 1
 
 STOPSIGNAL SIGINT
 

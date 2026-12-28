@@ -25,6 +25,31 @@ def sign_payload(secret: str, timestamp: str, body: bytes) -> str:
     return "sha256=" + mac.hexdigest()
 
 
+def verify_signature(
+    secret: str,
+    timestamp: str,
+    sig: str,
+    body: bytes,
+    now: float | None = None,
+    max_skew: int = 300,
+) -> bool:
+    """Verify SHA-256 HMAC signature and timestamp window matching app/scraper/signature.go."""
+    trimmed_secret = (secret or "").strip()
+    ts_str = (timestamp or "").strip()
+    sig_str = (sig or "").strip()
+    if not trimmed_secret or not ts_str or not sig_str:
+        return False
+    try:
+        unix_ts = int(ts_str)
+    except ValueError:
+        return False
+    ref_now = time.time() if now is None else float(now)
+    if abs(ref_now - unix_ts) > max_skew:
+        return False
+    expected = sign_payload(trimmed_secret, ts_str, body)
+    return hmac.compare_digest(expected, sig_str)
+
+
 class JobHubAPIError(RuntimeError):
     def __init__(self, status_code: int, message: str) -> None:
         super().__init__(f"JobHub API HTTP {status_code}: {message}")
@@ -148,9 +173,22 @@ class JobHubClient:
         ).encode("utf-8")
         await self._request_with_retry("POST", path, sign_bytes=body, content=body)
 
-    async def fetch_unhydrated(self, limit: int = 50) -> list[UnhydratedVacancy]:
+    async def fetch_unhydrated(
+        self, limit: int = 50, ids: list[int] | None = None
+    ) -> list[UnhydratedVacancy]:
         safe_limit = max(1, min(200, limit))
         path = f"/api/v1/internal/scraper/unhydrated?limit={safe_limit}"
+        if ids:
+            clean_ids: list[str] = []
+            seen: set[int] = set()
+            for raw_id in ids:
+                if raw_id > 0 and raw_id not in seen:
+                    seen.add(raw_id)
+                    clean_ids.append(str(raw_id))
+                    if len(clean_ids) >= 100:
+                        break
+            if clean_ids:
+                path = f"{path}&ids={','.join(clean_ids)}"
         res = await self._request_with_retry("GET", path, sign_bytes=path.encode("utf-8"))
         payload = res.json()
         raw_items = payload.get("data") or []

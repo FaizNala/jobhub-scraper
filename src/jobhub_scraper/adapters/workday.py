@@ -35,6 +35,53 @@ DEFAULT_WORKDAY_TENANTS: tuple[WorkdayTenant, ...] = (
 )
 
 
+_ID_LOCATION_MARKERS = (
+    "indonesia",
+    "jakarta",
+    "bandung",
+    "surabaya",
+    "bali",
+    "denpasar",
+    "yogyakarta",
+    "jogja",
+    "medan",
+    "semarang",
+    "tangerang",
+    "bekasi",
+    "depok",
+    "bogor",
+    "makassar",
+    "batam",
+    "malang",
+    "palembang",
+    "solo",
+    "surakarta",
+    "cikarang",
+    "karawang",
+    "sidoarjo",
+    "jawa",
+    "sumatera",
+)
+_REMOTE_LOCATION_MARKERS = ("remote", "worldwide", "global", "anywhere")
+
+
+def _is_indonesia_location(loc_lower: str) -> bool:
+    return any(marker in loc_lower for marker in _ID_LOCATION_MARKERS)
+
+
+def _is_remote_location(loc_lower: str) -> bool:
+    return any(marker in loc_lower for marker in _REMOTE_LOCATION_MARKERS)
+
+
+def _is_indonesia_or_remote(item: NormalizedVacancy) -> bool:
+    if (item.country_code or "").upper() == "ID":
+        return True
+    if (item.workplace_type or "").strip().lower() == "remote":
+        return True
+    loc_lower = (item.location or "").lower()
+    return _is_indonesia_location(loc_lower) or _is_remote_location(loc_lower)
+
+
 class WorkdayAdapter:
     name = "workday"
 
@@ -67,6 +114,8 @@ class WorkdayAdapter:
             for term in search_terms:
                 items = await self._fetch_tenant(tenant, term)
                 for item in items:
+                    if not _is_indonesia_or_remote(item):
+                        continue
                     if item.external_id not in seen_ids:
                         seen_ids.add(item.external_id)
                         collected.append(item)
@@ -76,7 +125,7 @@ class WorkdayAdapter:
     def _resolve_search_terms(target: ScrapeTarget | None, raw_query: str) -> tuple[str, ...]:
         lower_q = raw_query.lower()
         if target is None:
-            return ("Indonesia", "")
+            return ("Indonesia",)
         if target.country_code and target.country_code.upper() == "ID":
             if "indonesia" not in lower_q and "jakarta" not in lower_q:
                 if raw_query:
@@ -130,6 +179,11 @@ def parse_workday_payload(
         loc = str(item.get("locationsText") or "").strip() or (
             "Indonesia" if tenant.country_code == "ID" else "Global"
         )
+        loc_lower = loc.lower()
+        inferred_cc = tenant.country_code
+        if inferred_cc is None and _is_indonesia_location(loc_lower):
+            inferred_cc = "ID"
+        workplace_type = "Remote" if "remote" in loc_lower else "On-Site"
         raw_url = urljoin(base_site + "/", ext_path.lstrip("/"))
         posted_on = str(item.get("postedOn") or "").strip() or None
 
@@ -138,11 +192,12 @@ def parse_workday_payload(
                 title=title,
                 company=tenant.company,
                 location=loc,
+                workplace_type=workplace_type,
                 posted_at=posted_on if posted_on and len(posted_on) == 10 else None,
                 source_provider="workday",
                 external_id=f"{tenant.slug}:{ext_path}",
                 raw_url=raw_url,
-                country_code=tenant.country_code,
+                country_code=inferred_cc,
             )
         )
     return out

@@ -27,18 +27,39 @@ class DeallsAdapter:
     def supports(self, target: ScrapeTarget) -> bool:
         return target.country_code is None or target.country_code.upper() == "ID"
 
-    async def fetch(self, target: ScrapeTarget | None = None) -> list[NormalizedVacancy]:
+    async def fetch(
+        self,
+        target: ScrapeTarget | None = None,
+        *,
+        live: bool = False,
+        request_timeout: float | None = None,
+    ) -> list[NormalizedVacancy]:
         query = target.query.strip() if target else ""
         try:
-            items = await self._fetch_api(query=query, max_pages=3 if query else 15)
-            if items:
+            items = await self._fetch_api(
+                query=query,
+                max_pages=1 if live else (3 if query else 15),
+                request_timeout=request_timeout,
+            )
+            if items or live:
                 return items
         except Exception as exc:
+            if live:
+                raise
             logger.warning("Dealls JSON API failed (%s); falling back to SSR", exc)
 
-        return await self._fetch_ssr(query=query, max_pages=3 if query else 5)
+        return await self._fetch_ssr(
+            query=query,
+            max_pages=3 if query else 5,
+            request_timeout=request_timeout,
+        )
 
-    async def _fetch_api(self, query: str, max_pages: int) -> list[NormalizedVacancy]:
+    async def _fetch_api(
+        self,
+        query: str,
+        max_pages: int,
+        request_timeout: float | None = None,
+    ) -> list[NormalizedVacancy]:
         collected: list[NormalizedVacancy] = []
         seen_ids: set[str] = set()
 
@@ -54,7 +75,11 @@ class DeallsAdapter:
             if query:
                 params["search"] = query
 
-            res = await self._fetcher.get(_DEALLS_API_URL, params=params)
+            res = (
+                await self._fetcher.get(_DEALLS_API_URL, params=params, timeout=request_timeout)
+                if request_timeout is not None
+                else await self._fetcher.get(_DEALLS_API_URL, params=params)
+            )
             if res.status_code >= 400:
                 if page == 1:
                     raise RuntimeError(f"Dealls API HTTP {res.status_code}")
@@ -82,7 +107,12 @@ class DeallsAdapter:
 
         return collected
 
-    async def _fetch_ssr(self, query: str, max_pages: int) -> list[NormalizedVacancy]:
+    async def _fetch_ssr(
+        self,
+        query: str,
+        max_pages: int,
+        request_timeout: float | None = None,
+    ) -> list[NormalizedVacancy]:
         collected: list[NormalizedVacancy] = []
         seen_ids: set[str] = set()
 
@@ -94,7 +124,11 @@ class DeallsAdapter:
             if query:
                 params["search"] = query
 
-            res = await self._fetcher.get(_DEALLS_LIST_URL, params=params)
+            res = (
+                await self._fetcher.get(_DEALLS_LIST_URL, params=params, timeout=request_timeout)
+                if request_timeout is not None
+                else await self._fetcher.get(_DEALLS_LIST_URL, params=params)
+            )
             next_data = extract_next_data(res.text)
             if next_data is None:
                 break

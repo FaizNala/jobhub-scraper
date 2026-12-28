@@ -25,20 +25,37 @@ class KalibrrAdapter:
             return False
         return True
 
-    async def fetch(self, target: ScrapeTarget | None = None) -> list[NormalizedVacancy]:
+    async def fetch(
+        self,
+        target: ScrapeTarget | None = None,
+        *,
+        live: bool = False,
+        request_timeout: float | None = None,
+    ) -> list[NormalizedVacancy]:
         query = target.query.strip() if target else ""
-        max_pages = 3 if query else 20
+        max_pages = 1 if live else (3 if query else 20)
         country = "Philippines" if (target and target.country_code and target.country_code.upper() == "PH") else "Indonesia"
 
         try:
-            items = await self._fetch_search_api(query=query, country=country, max_pages=max_pages)
-            if items:
+            items = await self._fetch_search_api(
+                query=query,
+                country=country,
+                max_pages=max_pages,
+                request_timeout=request_timeout,
+            )
+            if items or live:
                 return items
         except Exception as exc:
+            if live:
+                raise
             logger.warning("Kalibrr JSON search failed (%s); falling back to SSR HTML", exc)
 
         url = self._build_search_url(target)
-        res = await self._fetcher.get(url)
+        res = (
+            await self._fetcher.get(url, timeout=request_timeout)
+            if request_timeout is not None
+            else await self._fetcher.get(url)
+        )
         next_data = extract_next_data(res.text)
         if next_data is not None:
             items = extract_kalibrr_jobs(next_data)
@@ -48,7 +65,11 @@ class KalibrrAdapter:
         return extract_job_postings_from_html(res.text, url, provider="kalibrr")
 
     async def _fetch_search_api(
-        self, query: str, country: str, max_pages: int
+        self,
+        query: str,
+        country: str,
+        max_pages: int,
+        request_timeout: float | None = None,
     ) -> list[NormalizedVacancy]:
         collected: list[NormalizedVacancy] = []
         seen_ids: set[str] = set()
@@ -64,7 +85,11 @@ class KalibrrAdapter:
             if query:
                 params["text"] = query
 
-            res = await self._fetcher.get(_SEARCH_API_URL, params=params)
+            res = (
+                await self._fetcher.get(_SEARCH_API_URL, params=params, timeout=request_timeout)
+                if request_timeout is not None
+                else await self._fetcher.get(_SEARCH_API_URL, params=params)
+            )
             if res.status_code >= 400:
                 raise RuntimeError(f"Kalibrr search HTTP {res.status_code}")
 
